@@ -6,7 +6,7 @@
             2500mAh LiPo, IP67 button on pin 27 <-> GND
 
   WHAT'S NEW vs v1.0:
-    - Silent sensor sample every 1 min; display refresh every 5th wake
+    - Silent sensor sample every 30s; display refresh every 5 min (10th wake)
     - Median-of-5 filtering (beach blankets, hands, seagulls: rejected)
     - 3 screens: aviators / channels+records / chart+dose+SED
     - Short press (<1.5s) = next screen (refreshes immediately)
@@ -27,8 +27,9 @@
 #include <driver/rtc_io.h>   // keeps the button pullup alive in deep sleep
 
 // ------------------------------ SETTINGS ----------------------------------
-#define SAMPLE_SECONDS   60     // silent sensor sample interval
-#define REFRESH_EVERY    5      // display refresh every Nth sample (5 min)
+#define SAMPLE_SECONDS   30     // silent sensor sample interval
+#define REFRESH_EVERY    10     // display refresh every Nth sample (5 min)
+#define CHART_SLOT_SECONDS (REFRESH_EVERY * SAMPLE_SECONDS) // real seconds/chart slot
 #define K_B              0.025f // UVI = K_B*UVB + K_A*UVA  (calibrate me!)
 #define K_A              0.0004f
 #define VBAT_CUTOFF      3.50f  // volts: below this -> charge-me mode
@@ -57,7 +58,7 @@ RTC_DATA_ATTR bool     deviceOn      = true;
 RTC_DATA_ATTR bool     lowBattShown  = false;
 RTC_DATA_ATTR uint32_t wakeCount     = 0;
 RTC_DATA_ATTR uint8_t  screenIdx     = 0;       // 0 aviators, 1 channels, 2 chart
-RTC_DATA_ATTR float    samples[5]    = {0};     // 1-min ring for median
+RTC_DATA_ATTR float    samples[5]    = {0};     // 30s ring for median
 RTC_DATA_ATTR uint8_t  sampleCount   = 0;
 RTC_DATA_ATTR uint8_t  sampleHead    = 0;
 RTC_DATA_ATTR float    lastUVA = 0, lastUVB = 0, lastUVC = 0;
@@ -343,6 +344,18 @@ void channelRow(int y, const char* name, float val, float vmax, uint16_t col) {
   display.setCursor(206, y + 4); display.printf("%.0f", vmax);
 }
 
+// Formats a duration as "+Nm" under an hour, else "+Nh" / "+N.Nh".
+void formatElapsed(char* buf, size_t n, uint32_t totalSeconds) {
+  uint32_t mins = totalSeconds / 60;
+  if (mins < 60) {
+    snprintf(buf, n, "+%um", mins);
+  } else {
+    float hrs = mins / 60.0f;
+    if (fabsf(hrs - roundf(hrs)) < 0.05f) snprintf(buf, n, "+%dh", (int)roundf(hrs));
+    else                                  snprintf(buf, n, "+%.1fh", hrs);
+  }
+}
+
 // ---------- Screen 3: UVI since power-on + dose + SED ----------
 void drawChart() {
   display.setTextSize(1);
@@ -361,7 +374,14 @@ void drawChart() {
   display.setTextColor(EPD_RED);
   display.setCursor(12, y7 - 3); display.print("7");
 
-  float dx = (float)(x1 - x0) / (CHART_SLOTS - 1);
+  // Line always stretches start->now across the full plot width, so the
+  // x-axis auto-scales to whatever the session's actual span is (it caps
+  // once the ring buffer fills at CHART_SLOTS * CHART_SLOT_SECONDS).
+  // CHART_SLOTS (78) stays well under the plot's 216px width, so every
+  // slot still gets its own pixel column -- no overlapping points even
+  // with a full buffer.
+  uint8_t steps = (chartCount > 1) ? chartCount - 1 : 1;
+  float dx = (float)(x1 - x0) / steps;
   int px = -1, py = -1;
   for (int i = 0; i < chartCount; i++) {
     float uvi = chart[i] / 10.0f;
@@ -372,10 +392,22 @@ void drawChart() {
   }
   if (px >= 0) display.fillCircle(px, py, 3, EPD_RED); // "now" dot
 
+  // Ticks/labels: start is always +0h; mid and end reflect the real
+  // elapsed time spanned by the chart so far, since each slot is a
+  // defined CHART_SLOT_SECONDS wide.
+  uint32_t totalSec = (chartCount > 1) ? (uint32_t)(chartCount - 1) * CHART_SLOT_SECONDS : 0;
+  int xMid = (x0 + x1) / 2;
+  display.drawFastVLine(xMid, y0 + 1, 3, EPD_BLACK);   // midpoint tick
+  display.drawFastVLine(x1,   y0 + 1, 3, EPD_BLACK);   // end tick
+
+  char midLbl[8], endLbl[8];
+  formatElapsed(midLbl, sizeof(midLbl), totalSec / 2);
+  formatElapsed(endLbl, sizeof(endLbl), totalSec);
+
   display.setTextColor(EPD_BLACK);
-  display.setCursor(x0, 104);        display.print("start");
-  display.setCursor(x0 + 99, 104);   display.print("+3h");
-  display.setCursor(x1 - 18, 104);   display.print("+6h");
+  display.setCursor(x0, 104);                             display.print("start");
+  display.setCursor(xMid - (int)strlen(midLbl) * 3, 104); display.print(midLbl);
+  display.setCursor(x1  - (int)strlen(endLbl) * 6, 104);  display.print(endLbl);
   display.setCursor(4, 114);
   display.printf("sun dose: %.1f uvi-h", doseUVIh);
 }
